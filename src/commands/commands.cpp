@@ -567,11 +567,19 @@ int command_get(int udp_fd, const struct sockaddr_in *server, int ds_port,
     std::string last_error;
     for (const PeerEndpoint &endpoint : locations) {
         unsigned long long received_size = 0;
-        if (download_peer_file(endpoint.ip, endpoint.port, filename, filename,
-                               &received_size, last_error) == 0) {
+
+        // TESTE TEMPORÁRIO: forçar o IP local do João
+        std::string peer_ip = endpoint.ip;
+
+        if (endpoint.uid == "123678") {
+            peer_ip = "127.0.0.1";
+        }
+
+        if (download_peer_file(peer_ip, endpoint.port, filename, filename,
+                            &received_size, last_error) == 0) {
             printf("Downloaded %s (%llu bytes) from UID %s at %s:%d.\n",
-                   filename, received_size, endpoint.uid.c_str(),
-                   endpoint.ip.c_str(), endpoint.port);
+                filename, received_size, endpoint.uid.c_str(),
+                peer_ip.c_str(), endpoint.port);
             return 0;
         }
         if (lstat(filename, &destination_info) == 0) {
