@@ -100,6 +100,21 @@ int valid_label(const char *label)
     return 1;
 }
 
+int parse_file_size(const std::string &text, unsigned long long &value)
+{
+    if (text.empty() || text.size() > 8)
+        return 0;
+    value = 0;
+    for (const unsigned char character : text) {
+        if (character < '0' || character > '9')
+            return 0;
+        value = value * 10 + static_cast<unsigned long long>(character - '0');
+        if (value > static_cast<unsigned long long>(MAX_FILE_SIZE))
+            return 0;
+    }
+    return 1;
+}
+
 double Calculate_Random(void)
 {
     thread_local std::mt19937_64 generator(std::random_device{}());
@@ -107,37 +122,10 @@ double Calculate_Random(void)
     return distribution(generator);
 }
 
-int send_request(int fd, const struct sockaddr_in *server,
-                 const char *request, char *reply, size_t reply_size)
+namespace {
+int receive_udp_reply(int fd, const struct sockaddr_in *server,
+                      char *reply, size_t reply_size)
 {
-    if (fd < 0 || server == nullptr || request == nullptr || reply == nullptr ||
-        server->sin_family != AF_INET || server->sin_port == 0 ||
-        fd >= FD_SETSIZE || reply_size < 2) {
-        fprintf(stderr, "Invalid UDP request parameters.\n");
-        return -1;
-    }
-    reply[0] = '\0';
-
-    const size_t request_length = strlen(request);
-    if (request_length == 0) {
-        fprintf(stderr, "UDP request cannot be empty.\n");
-        return -1;
-    }
-    ssize_t sent;
-    do {
-        sent = sendto(fd, request, request_length, 0,
-                      reinterpret_cast<const struct sockaddr *>(server),
-                      sizeof(*server));
-    } while (sent < 0 && errno == EINTR);
-    if (sent < 0) {
-        perror("sendto");
-        return -1;
-    }
-    if (static_cast<size_t>(sent) != request_length) {
-        fprintf(stderr, "Incomplete UDP request sent to Directory Server.\n");
-        return -1;
-    }
-
     constexpr int UDP_REPLY_TIMEOUT_MS = 10000;
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(UDP_REPLY_TIMEOUT_MS);
@@ -208,6 +196,42 @@ int send_request(int fd, const struct sockaddr_in *server,
         return 0;
     }
 }
+} // namespace
+
+int send_request(int fd, const struct sockaddr_in *server,
+                 const char *request, char *reply, size_t reply_size)
+{
+    if (fd < 0 || server == nullptr || request == nullptr || reply == nullptr ||
+        server->sin_family != AF_INET || server->sin_port == 0 ||
+        fd >= FD_SETSIZE || reply_size < 2) {
+        fprintf(stderr, "Invalid UDP request parameters.\n");
+        return -1;
+    }
+    reply[0] = '\0';
+
+    const size_t request_length = strlen(request);
+    if (request_length == 0) {
+        fprintf(stderr, "UDP request cannot be empty.\n");
+        return -1;
+    }
+    ssize_t sent;
+    do {
+        sent = sendto(fd, request, request_length, 0,
+                      reinterpret_cast<const struct sockaddr *>(server),
+                      sizeof(*server));
+    } while (sent < 0 && errno == EINTR);
+    if (sent < 0) {
+        perror("sendto");
+        return -1;
+    }
+    if (static_cast<size_t>(sent) != request_length) {
+        fprintf(stderr, "Incomplete UDP request sent to Directory Server.\n");
+        return -1;
+    }
+
+    return receive_udp_reply(fd, server, reply, reply_size);
+}
+
 
 int parse_reply(const char *reply, const char *expected_prefix,
                 char *status, size_t status_size)
@@ -242,50 +266,4 @@ int parse_reply(const char *reply, const char *expected_prefix,
     memcpy(status, separator + 1, value_size);
     status[value_size] = '\0';
     return 0;
-}
-
-void print_login_result(const char *status)
-{
-    if (strcmp(status, "OK") == 0)
-        printf("Login successful.\n");
-    else if (strcmp(status, "NOK") == 0)
-        printf("Login failed: incorrect password.\n");
-    else if (strcmp(status, "REG") == 0)
-        printf("New user registered and logged in successfully.\n");
-    else if (strcmp(status, "ERR") == 0)
-        printf("Login failed: invalid request or parameters.\n");
-    else
-        printf("Login failed: status %s.\n", status);
-}
-
-void print_logout_result(const char *status)
-{
-    if (strcmp(status, "OK") == 0)
-        printf("Logout successful.\n");
-    else if (strcmp(status, "NLG") == 0)
-        printf("Logout failed: user is not logged in.\n");
-    else if (strcmp(status, "UNR") == 0)
-        printf("Logout failed: user is not registered.\n");
-    else if (strcmp(status, "WRP") == 0)
-        printf("Logout failed: incorrect password.\n");
-    else if (strcmp(status, "ERR") == 0)
-        printf("Logout failed: invalid request or parameters.\n");
-    else
-        printf("Logout failed: status %s.\n", status);
-}
-
-void print_unregister_result(const char *status)
-{
-    if (strcmp(status, "OK") == 0)
-        printf("Unregister successful.\n");
-    else if (strcmp(status, "NOK") == 0)
-        printf("Unregister failed: user is not logged in.\n");
-    else if (strcmp(status, "UNR") == 0)
-        printf("Unregister failed: user is not registered.\n");
-    else if (strcmp(status, "WRP") == 0)
-        printf("Unregister failed: incorrect password.\n");
-    else if (strcmp(status, "ERR") == 0)
-        printf("Unregister failed: invalid request or parameters.\n");
-    else
-        printf("Unregister failed: status %s.\n", status);
 }

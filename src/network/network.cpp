@@ -1,4 +1,5 @@
 #include "network.h"
+#include "scoped_fd.h"
 
 #include <arpa/inet.h>
 #include <chrono>
@@ -75,22 +76,7 @@ int wait_for_socket(int fd, bool wait_for_read, const TcpDeadline &deadline)
 
 int send_flags(void)
 {
-    int flags = MSG_DONTWAIT;
-#ifdef MSG_NOSIGNAL
-    flags |= MSG_NOSIGNAL;
-#endif
-    return flags;
-}
-
-int prevent_sigpipe(int fd)
-{
-#ifdef SO_NOSIGPIPE
-    const int enabled = 1;
-    return setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
-#else
-    (void)fd;
-    return 0;
-#endif
+    return MSG_DONTWAIT;
 }
 
 int write_all_until(int fd, const char *data, size_t length,
@@ -111,6 +97,95 @@ int write_all_until(int fd, const char *data, size_t length,
             return -1;
         }
         offset += static_cast<size_t>(written);
+    }
+    return 0;
+}
+
+bool validate_tcp_request(const char *request, size_t request_length)
+{
+    const char *request_newline = static_cast<const char *>(
+        memchr(request, '\n', request_length));
+    if (request_length == 0 ||
+        request_newline != request + request_length - 1) {
+        fprintf(stderr, "TCP request must be a single newline-terminated message.\n");
+        return false;
+    }
+    for (size_t i = 0; i + 1 < request_length; ++i) {
+        const unsigned char character = static_cast<unsigned char>(request[i]);
+        if (character < ' ' || character > '~') {
+            fprintf(stderr, "TCP request contains an invalid character.\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+int read_tcp_reply(int fd, std::string &reply, const TcpDeadline &deadline)
+{
+    bool terminated = false;
+    char buffer[4096];
+    while (!terminated) {
+        if (wait_for_socket(fd, true, deadline) < 0) {
+            perror("read from Directory Server");
+            reply.clear();
+            return -1;
+        }
+        const ssize_t received = recv(fd, buffer, sizeof(buffer), MSG_DONTWAIT);
+        if (received < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+            continue;
+        if (received < 0) {
+            perror("read from Directory Server");
+            reply.clear();
+            return -1;
+        }
+        if (received == 0)
+            break;
+
+        const size_t received_size = static_cast<size_t>(received);
+        if (received_size > MAX_TCP_REPLY_BYTES - reply.size()) {
+            fprintf(stderr, "Directory Server TCP reply exceeds the 1 MiB limit.\n");
+            reply.clear();
+            return -1;
+        }
+        const char *newline = static_cast<const char *>(
+            memchr(buffer, '\n', received_size));
+        if (newline != nullptr && newline != buffer + received - 1) {
+            fprintf(stderr, "Directory Server sent data outside the TCP reply line.\n");
+            reply.clear();
+            return -1;
+        }
+        for (size_t i = 0; i < received_size; ++i) {
+            const unsigned char character = static_cast<unsigned char>(buffer[i]);
+            if (character != '\n' && (character < ' ' || character > '~')) {
+                fprintf(stderr, "Directory Server sent a non-text TCP reply.\n");
+                reply.clear();
+                return -1;
+            }
+        }
+        try {
+            reply.append(buffer, received_size);
+        } catch (const std::exception &) {
+            fprintf(stderr, "Could not store Directory Server TCP reply.\n");
+            reply.clear();
+            return -1;
+        }
+        terminated = newline != nullptr;
+    }
+
+    if (reply.empty()) {
+        fprintf(stderr, "Empty reply from Directory Server.\n");
+        return -1;
+    }
+    if (!terminated) {
+        fprintf(stderr, "Incomplete TCP reply from Directory Server.\n");
+        reply.clear();
+        return -1;
+    }
+    if (reply.size() < 2 || reply.back() != '\n' ||
+        reply.find('\n') != reply.size() - 1) {
+        fprintf(stderr, "Directory Server sent data outside the TCP reply line.\n");
+        reply.clear();
+        return -1;
     }
     return 0;
 }
@@ -201,7 +276,7 @@ int connect_tcp_with_timeout(int fd, const struct sockaddr_in *address,
     return result;
 }
 
-int set_tcp_io_timeouts(int fd, int timeout_seconds)
+int set_tcp_receive_timeout(int fd, int timeout_seconds)
 {
     if (fd < 0 || timeout_seconds <= 0) {
         errno = EINVAL;
@@ -209,11 +284,7 @@ int set_tcp_io_timeouts(int fd, int timeout_seconds)
     }
 
     const struct timeval timeout = {timeout_seconds, 0};
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
-        return -1;
-    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0)
-        return -1;
-    return 0;
+    return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 }
 
 int tcp_exchange(const struct sockaddr_in *server, int port,
@@ -227,26 +298,14 @@ int tcp_exchange(const struct sockaddr_in *server, int port,
     }
 
     const size_t request_length = strlen(request);
-    const char *request_newline = static_cast<const char *>(
-        memchr(request, '\n', request_length));
-    if (request_length == 0 ||
-        request_newline != request + request_length - 1) {
-        fprintf(stderr, "TCP request must be a single newline-terminated message.\n");
+    if (!validate_tcp_request(request, request_length))
         return -1;
-    }
-    for (size_t i = 0; i + 1 < request_length; ++i) {
-        const unsigned char character = static_cast<unsigned char>(request[i]);
-        if (character < ' ' || character > '~') {
-            fprintf(stderr, "TCP request contains an invalid character.\n");
-            return -1;
-        }
-    }
 
     const TcpDeadline deadline = std::chrono::steady_clock::now() +
                                  std::chrono::milliseconds(TCP_CONTROL_TIMEOUT_MS);
 
-    const int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
+    ScopedFd socket_fd(socket(AF_INET, SOCK_STREAM, 0));
+    if (socket_fd.get() < 0) {
         perror("socket TCP");
         return -1;
     }
@@ -259,102 +318,21 @@ int tcp_exchange(const struct sockaddr_in *server, int port,
     if (connect_timeout_ms <= 0) {
         errno = ETIMEDOUT;
         perror("connect to Directory Server");
-        close(fd);
         return -1;
     }
-    if (prevent_sigpipe(fd) < 0) {
-        perror("configure Directory Server TCP socket");
-        close(fd);
-        return -1;
-    }
-    if (connect_tcp_with_timeout(fd, &target, connect_timeout_ms) < 0) {
+    if (connect_tcp_with_timeout(socket_fd.get(), &target, connect_timeout_ms) < 0) {
         perror("connect to Directory Server");
-        close(fd);
         return -1;
     }
 
-    if (write_all_until(fd, request, request_length, deadline) < 0) {
+    if (write_all_until(socket_fd.get(), request, request_length, deadline) < 0) {
         perror("write to Directory Server");
-        close(fd);
         return -1;
     }
-    if (shutdown(fd, SHUT_WR) < 0) {
+    if (shutdown(socket_fd.get(), SHUT_WR) < 0) {
         perror("shutdown Directory Server TCP socket");
-        close(fd);
         return -1;
     }
 
-    bool terminated = false;
-    char buffer[4096];
-    while (!terminated) {
-        if (wait_for_socket(fd, true, deadline) < 0) {
-            perror("read from Directory Server");
-            close(fd);
-            reply.clear();
-            return -1;
-        }
-        const ssize_t received = recv(fd, buffer, sizeof(buffer), MSG_DONTWAIT);
-        if (received < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
-            continue;
-        if (received < 0) {
-            perror("read from Directory Server");
-            close(fd);
-            reply.clear();
-            return -1;
-        }
-        if (received == 0)
-            break;
-
-        const size_t received_size = static_cast<size_t>(received);
-        if (received_size > MAX_TCP_REPLY_BYTES - reply.size()) {
-            fprintf(stderr, "Directory Server TCP reply exceeds the 1 MiB limit.\n");
-            close(fd);
-            reply.clear();
-            return -1;
-        }
-        const char *newline = static_cast<const char *>(
-            memchr(buffer, '\n', received_size));
-        if (newline != nullptr && newline != buffer + received - 1) {
-            fprintf(stderr, "Directory Server sent data outside the TCP reply line.\n");
-            close(fd);
-            reply.clear();
-            return -1;
-        }
-        for (size_t i = 0; i < received_size; ++i) {
-            const unsigned char character = static_cast<unsigned char>(buffer[i]);
-            if (character != '\n' && (character < ' ' || character > '~')) {
-                fprintf(stderr, "Directory Server sent a non-text TCP reply.\n");
-                close(fd);
-                reply.clear();
-                return -1;
-            }
-        }
-        try {
-            reply.append(buffer, received_size);
-        } catch (const std::exception &) {
-            fprintf(stderr, "Could not store Directory Server TCP reply.\n");
-            close(fd);
-            reply.clear();
-            return -1;
-        }
-        terminated = newline != nullptr;
-    }
-
-    close(fd);
-    if (reply.empty()) {
-        fprintf(stderr, "Empty reply from Directory Server.\n");
-        return -1;
-    }
-    if (!terminated) {
-        fprintf(stderr, "Incomplete TCP reply from Directory Server.\n");
-        reply.clear();
-        return -1;
-    }
-    if (reply.size() < 2 || reply.back() != '\n' ||
-        reply.find('\n') != reply.size() - 1) {
-        fprintf(stderr, "Directory Server sent data outside the TCP reply line.\n");
-        reply.clear();
-        return -1;
-    }
-    return 0;
+    return read_tcp_reply(socket_fd.get(), reply, deadline);
 }

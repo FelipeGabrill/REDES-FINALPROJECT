@@ -2,8 +2,10 @@
 
 #include "network.h"
 #include "peer.h"
+#include "scoped_fd.h"
 
 #include <arpa/inet.h>
+#include <algorithm>
 #include <errno.h>
 #include <fcntl.h>
 #include <initializer_list>
@@ -33,6 +35,52 @@ void report_resource_status(const char *operation, const char *status)
         printf("%s failed: invalid request or parameters.\n", operation);
     else
         printf("%s failed: status %s.\n", operation, status);
+}
+
+void report_login_status(const char *status)
+{
+    if (strcmp(status, "OK") == 0)
+        printf("Login successful.\n");
+    else if (strcmp(status, "NOK") == 0)
+        printf("Login failed: incorrect password.\n");
+    else if (strcmp(status, "REG") == 0)
+        printf("New user registered and logged in successfully.\n");
+    else if (strcmp(status, "ERR") == 0)
+        printf("Login failed: invalid request or parameters.\n");
+    else
+        printf("Login failed: status %s.\n", status);
+}
+
+void report_logout_status(const char *status)
+{
+    if (strcmp(status, "OK") == 0)
+        printf("Logout successful.\n");
+    else if (strcmp(status, "NLG") == 0)
+        printf("Logout failed: user is not logged in.\n");
+    else if (strcmp(status, "UNR") == 0)
+        printf("Logout failed: user is not registered.\n");
+    else if (strcmp(status, "WRP") == 0)
+        printf("Logout failed: incorrect password.\n");
+    else if (strcmp(status, "ERR") == 0)
+        printf("Logout failed: invalid request or parameters.\n");
+    else
+        printf("Logout failed: status %s.\n", status);
+}
+
+void report_unregister_status(const char *status)
+{
+    if (strcmp(status, "OK") == 0)
+        printf("Unregister successful.\n");
+    else if (strcmp(status, "NOK") == 0)
+        printf("Unregister failed: user is not logged in.\n");
+    else if (strcmp(status, "UNR") == 0)
+        printf("Unregister failed: user is not registered.\n");
+    else if (strcmp(status, "WRP") == 0)
+        printf("Unregister failed: incorrect password.\n");
+    else if (strcmp(status, "ERR") == 0)
+        printf("Unregister failed: invalid request or parameters.\n");
+    else
+        printf("Unregister failed: status %s.\n", status);
 }
 
 bool status_is_allowed(const char *status,
@@ -86,21 +134,6 @@ int udp_resource_request(int fd, const struct sockaddr_in *server,
     return 0;
 }
 
-bool parse_file_size(const std::string &text, unsigned long long &value)
-{
-    if (text.empty() || text.size() > 8)
-        return false;
-    value = 0;
-    for (const unsigned char character : text) {
-        if (character < '0' || character > '9')
-            return false;
-        value = value * 10 + static_cast<unsigned long long>(character - '0');
-        if (value > static_cast<unsigned long long>(MAX_FILE_SIZE))
-            return false;
-    }
-    return true;
-}
-
 bool split_protocol_line(const std::string &message,
                          std::vector<std::string> &tokens)
 {
@@ -129,11 +162,56 @@ bool split_protocol_line(const std::string &message,
 
 struct Version {
     std::string uid;
-    std::string size;
     std::string label;
     std::string publication_time;
     std::string availability;
+    unsigned long long size_bytes = 0;
 };
+
+std::vector<Version> select_download_candidates(
+    const std::vector<Version> &versions, const char *label)
+{
+    std::vector<Version> candidates;
+    for (const Version &version : versions) {
+        if (version.availability != "AVL")
+            continue;
+        if (label != nullptr && version.label != label)
+            continue;
+        candidates.push_back(version);
+    }
+
+    std::sort(candidates.begin(), candidates.end(),
+              [](const Version &left, const Version &right) {
+                  if (left.publication_time != right.publication_time)
+                      return left.publication_time > right.publication_time;
+                  return left.uid < right.uid;
+              });
+    return candidates;
+}
+
+enum class DownloadResult { Success, DestinationExists, AllPeersFailed };
+
+DownloadResult download_from_locations(
+    const std::string &filename, const std::vector<PeerEndpoint> &locations,
+    PeerEndpoint &successful_peer, std::string &last_error)
+{
+    struct stat destination_info;
+    for (const PeerEndpoint &endpoint : locations) {
+        std::string peer_ip = endpoint.ip;
+        if (endpoint.uid == "123678")
+            peer_ip = "127.0.0.1";
+
+        if (download_peer_file(peer_ip, endpoint.port, filename, filename,
+                               endpoint.expected_size, last_error) == 0) {
+            successful_peer = endpoint;
+            successful_peer.ip = peer_ip;
+            return DownloadResult::Success;
+        }
+        if (lstat(filename.c_str(), &destination_info) == 0)
+            return DownloadResult::DestinationExists;
+    }
+    return DownloadResult::AllPeersFailed;
+}
 
 enum class VersionsResult { Ok, Empty, Error };
 
@@ -178,10 +256,13 @@ VersionsResult fetch_versions(const struct sockaddr_in *server, int ds_port,
 
     std::set<std::string> unique_uids;
     for (size_t i = 2; i < fields.size(); i += 5) {
-        Version version{fields[i], fields[i + 1], fields[i + 2], fields[i + 3],
-                        fields[i + 4]};
-        unsigned long long size = 0;
-        if (!valid_uid(version.uid.c_str()) || !parse_file_size(version.size, size) ||
+        Version version;
+        version.uid = fields[i];
+        version.label = fields[i + 2];
+        version.publication_time = fields[i + 3];
+        version.availability = fields[i + 4];
+        if (!valid_uid(version.uid.c_str()) ||
+            !parse_file_size(fields[i + 1], version.size_bytes) ||
             !valid_label(version.label.c_str()) ||
             (version.availability != "AVL" && version.availability != "NAV") ||
             !unique_uids.insert(version.uid).second) {
@@ -237,7 +318,7 @@ int query_location(int fd, const struct sockaddr_in *server,
             fprintf(stderr, "Invalid peer endpoint in Directory Server reply.\n");
             return -1;
         }
-        locations.push_back({version.uid, fields[i], port});
+        locations.push_back({version.uid, fields[i], port, version.size_bytes});
         ++endpoint_count;
     }
     return endpoint_count;
@@ -246,16 +327,25 @@ int query_location(int fd, const struct sockaddr_in *server,
 int find_locations(int fd, const struct sockaddr_in *server,
                    const std::string &filename,
                    const std::vector<Version> &versions,
-                   std::vector<PeerEndpoint> &locations)
+                   std::vector<PeerEndpoint> &locations,
+                   bool continue_after_lookup_error = false,
+                   size_t *lookup_failures = nullptr)
 {
+    if (lookup_failures != nullptr)
+        *lookup_failures = 0;
     std::set<std::string> unique_endpoints;
     for (const Version &version : versions) {
         if (version.availability != "AVL")
             continue;
         std::vector<PeerEndpoint> found;
         const int result = query_location(fd, server, filename, version, found);
-        if (result < 0)
+        if (result < 0) {
+            if (lookup_failures != nullptr)
+                ++*lookup_failures;
+            if (continue_after_lookup_error)
+                continue;
             return -1;
+        }
         for (const PeerEndpoint &endpoint : found) {
             const std::string key = endpoint.uid + " " + endpoint.ip + " " +
                                     std::to_string(endpoint.port);
@@ -297,7 +387,7 @@ int command_login(int fd, const struct sockaddr_in *server,
         return -1;
     }
 
-    print_login_result(status);
+    report_login_status(status);
     if (strcmp(status, "OK") == 0 || strcmp(status, "REG") == 0) {
         snprintf(user->uid, sizeof(user->uid), "%s", uid);
         snprintf(user->password, sizeof(user->password), "%s", password);
@@ -323,7 +413,7 @@ int command_logout(int fd, const struct sockaddr_in *server, UserState *user)
         return -1;
     }
 
-    print_logout_result(status);
+    report_logout_status(status);
     if (strcmp(status, "OK") == 0 || strcmp(status, "NLG") == 0 ||
         strcmp(status, "UNR") == 0)
         clear_user_session(user);
@@ -347,7 +437,7 @@ int command_unregister(int fd, const struct sockaddr_in *server, UserState *user
         return -1;
     }
 
-    print_unregister_result(status);
+    report_unregister_status(status);
     if (strcmp(status, "OK") == 0 || strcmp(status, "NOK") == 0 ||
         strcmp(status, "UNR") == 0)
         clear_user_session(user);
@@ -368,23 +458,21 @@ int command_publish(int fd, const struct sockaddr_in *server, UserState *user,
         return 0;
     }
 
-    const int file_fd = open(filename, O_RDONLY | O_NOFOLLOW);
-    if (file_fd < 0) {
+    ScopedFd file_fd(open(filename, O_RDONLY | O_NOFOLLOW));
+    if (file_fd.get() < 0) {
         printf("File does not exist in the current directory: %s\n", filename);
         return 0;
     }
     struct stat info;
-    if (fstat(file_fd, &info) < 0 || !S_ISREG(info.st_mode)) {
-        close(file_fd);
+    if (fstat(file_fd.get(), &info) < 0 || !S_ISREG(info.st_mode)) {
         printf("File does not exist in the current directory: %s\n", filename);
         return 0;
     }
     if (info.st_size < 0 || info.st_size > MAX_FILE_SIZE) {
-        close(file_fd);
         printf("File size must be between 0 and 10,000,000 bytes.\n");
         return 0;
     }
-    close(file_fd);
+    file_fd.close();
 
     char request[MAX_MESSAGE];
     snprintf(request, sizeof(request), "PUB %s %s %s %lld %s\n",
@@ -486,8 +574,8 @@ int command_versions(const struct sockaddr_in *server, int ds_port,
         return 0;
     }
     for (const Version &entry : versions) {
-        printf("  UID %s | %s bytes | label %s | published %s | %s\n",
-               entry.uid.c_str(), entry.size.c_str(), entry.label.c_str(),
+        printf("  UID %s | %llu bytes | label %s | published %s | %s\n",
+               entry.uid.c_str(), entry.size_bytes, entry.label.c_str(),
                entry.publication_time.c_str(),
                entry.availability == "AVL" ? "online" : "offline");
     }
@@ -529,10 +617,14 @@ int command_where(int udp_fd, const struct sockaddr_in *server, int ds_port,
 }
 
 int command_get(int udp_fd, const struct sockaddr_in *server, int ds_port,
-                const char *filename)
+                const char *filename, const char *label)
 {
     if (!valid_filename(filename)) {
         printf("Invalid filename.\n");
+        return 0;
+    }
+    if (label != nullptr && !valid_label(label)) {
+        printf("Invalid label: use 1 to 20 ASCII letters, digits, '-' or '_'.\n");
         return 0;
     }
 
@@ -552,42 +644,58 @@ int command_get(int udp_fd, const struct sockaddr_in *server, int ds_port,
     if (result == VersionsResult::Error)
         return -1;
     if (result == VersionsResult::Empty || versions.empty()) {
-        printf("No available versions for %s.\n", filename);
+        if (label != nullptr)
+            printf("No available versions for %s with label %s.\n", filename,
+                   label);
+        else
+            printf("No available versions for %s.\n", filename);
+        return 0;
+    }
+
+    std::vector<Version> candidates = select_download_candidates(versions, label);
+    if (candidates.empty()) {
+        if (label != nullptr)
+            printf("No available versions for %s with label %s.\n", filename,
+                   label);
+        else
+            printf("No peer is currently online and publishing %s.\n", filename);
         return 0;
     }
 
     std::vector<PeerEndpoint> locations;
-    if (find_locations(udp_fd, server, filename, versions, locations) < 0)
+    size_t lookup_failures = 0;
+    if (find_locations(udp_fd, server, filename, candidates, locations, true,
+                       &lookup_failures) < 0)
         return -1;
     if (locations.empty()) {
-        printf("No peer is currently online and publishing %s.\n", filename);
+        if (lookup_failures > 0) {
+            printf("Could not locate any eligible peer for %s; one or more location queries failed.\n",
+                   filename);
+            return -1;
+        }
+        if (label != nullptr)
+            printf("No peer is currently online and publishing %s with label %s.\n",
+                   filename, label);
+        else
+            printf("No peer is currently online and publishing %s.\n", filename);
         return 0;
     }
 
     std::string last_error;
-    for (const PeerEndpoint &endpoint : locations) {
-        unsigned long long received_size = 0;
-
-        // TESTE TEMPORÁRIO: forçar o IP local do João
-        std::string peer_ip = endpoint.ip;
-
-        if (endpoint.uid == "123678") {
-            peer_ip = "127.0.0.1";
-        }
-
-        if (download_peer_file(peer_ip, endpoint.port, filename, filename,
-                            &received_size, last_error) == 0) {
-            printf("Downloaded %s (%llu bytes) from UID %s at %s:%d.\n",
-                filename, received_size, endpoint.uid.c_str(),
-                peer_ip.c_str(), endpoint.port);
-            return 0;
-        }
-        if (lstat(filename, &destination_info) == 0) {
-            printf("Download failed: destination already exists: %s\n", filename);
-            return 0;
-        }
+    PeerEndpoint successful_peer;
+    const DownloadResult download_result = download_from_locations(
+        filename, locations, successful_peer, last_error);
+    if (download_result == DownloadResult::Success) {
+        printf("Downloaded %s (%llu bytes) from UID %s at %s:%d.\n",
+               filename, successful_peer.expected_size,
+               successful_peer.uid.c_str(),
+               successful_peer.ip.c_str(), successful_peer.port);
+        return 0;
     }
-
+    if (download_result == DownloadResult::DestinationExists) {
+        printf("Download failed: destination already exists: %s\n", filename);
+        return 0;
+    }
     printf("Download failed from all available peers: %s\n", last_error.c_str());
     return -1;
 }

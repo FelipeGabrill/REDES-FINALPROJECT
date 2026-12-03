@@ -27,6 +27,8 @@ private:
 
     void serve(int port, std::promise<std::string> startup_result);
     void remove_active_client(int fd);
+    void reap_finished_workers();
+    void handle_accepted_client(int client_fd);
 
     std::mutex lifecycle_mutex_;
     std::mutex workers_mutex_;
@@ -40,7 +42,7 @@ private:
 int download_peer_file(const std::string &peer_ip, int peer_port,
                        const std::string &filename,
                        const std::string &destination,
-                       unsigned long long *received_size,
+                       unsigned long long expected_size,
                        std::string &error);
 
 #endif

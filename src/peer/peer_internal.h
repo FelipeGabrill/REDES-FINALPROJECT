@@ -1,12 +1,13 @@
 #ifndef PEER_INTERNAL_H
 #define PEER_INTERNAL_H
 
+#include "scoped_fd.h"
 #include <chrono>
 #include <errno.h>
 #include <poll.h>
 #include <string>
-#include <vector>
 #include <sys/socket.h>
+#include <vector>
 
 namespace peer_internal {
 
@@ -52,24 +53,9 @@ inline int wait_for_socket(int fd, short events, const PeerDeadline &deadline)
     }
 }
 
-inline int prevent_sigpipe(int fd)
-{
-#ifdef SO_NOSIGPIPE
-    const int enabled = 1;
-    return setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
-#else
-    (void)fd;
-    return 0;
-#endif
-}
-
 inline int peer_send_flags(void)
 {
-    int flags = MSG_DONTWAIT;
-#ifdef MSG_NOSIGNAL
-    flags |= MSG_NOSIGNAL;
-#endif
-    return flags;
+    return MSG_DONTWAIT;
 }
 
 inline int write_all_until(int fd, const char *data, size_t length,

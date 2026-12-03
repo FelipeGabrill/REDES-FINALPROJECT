@@ -9,6 +9,7 @@ struct PeerEndpoint {
     std::string uid;
     std::string ip;
     int port;
+    unsigned long long expected_size;
 };
 
 int command_login(int fd, const struct sockaddr_in *server,
@@ -26,6 +27,6 @@ int command_versions(const struct sockaddr_in *server, int ds_port,
 int command_where(int udp_fd, const struct sockaddr_in *server, int ds_port,
                   const char *filename);
 int command_get(int udp_fd, const struct sockaddr_in *server, int ds_port,
-                const char *filename);
+                const char *filename, const char *label = nullptr);
 
 #endif

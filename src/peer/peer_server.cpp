@@ -1,6 +1,5 @@
 #include "peer.h"
 
-#include "network.h"
 #include "peer_internal.h"
 #include "protocol.h"
 
@@ -50,74 +49,54 @@ void send_peer_status(int fd, const char *status)
 {
     char response[32];
     const int length = snprintf(response, sizeof(response), "RGT %s\n", status);
-    if (length <= 0 || static_cast<size_t>(length) >= sizeof(response) ||
-        prevent_sigpipe(fd) < 0)
+    if (length <= 0 || static_cast<size_t>(length) >= sizeof(response))
         return;
 
-    size_t offset = 0;
-    while (offset < static_cast<size_t>(length)) {
-        const ssize_t sent = send(fd, response + offset,
-                                  static_cast<size_t>(length) - offset,
-                                  peer_send_flags());
-        if (sent < 0 && errno == EINTR)
-            continue;
-        if (sent <= 0)
-            return;
-        offset += static_cast<size_t>(sent);
-    }
+    const PeerDeadline deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(TCP_CONTROL_DEADLINE_MS);
+    if (write_all_until(fd, response, static_cast<size_t>(length), deadline) < 0)
+        return;
 }
 
-void serve_connection(int fd)
+bool read_get_request(int fd, std::string &filename)
 {
-    if (set_tcp_io_timeouts(fd, TCP_IDLE_TIMEOUT_SECONDS) < 0)
-        return;
-    if (prevent_sigpipe(fd) < 0)
-        return;
     const PeerDeadline request_deadline = std::chrono::steady_clock::now() +
                                           std::chrono::milliseconds(TCP_CONTROL_DEADLINE_MS);
-
     std::string request;
     if (!read_line_until(fd, request, 128, request_deadline)) {
         send_peer_status(fd, "ERR");
-        return;
+        return false;
     }
 
     std::vector<std::string> fields;
     if (!split_protocol_tokens(request, fields) || fields.size() != 2 ||
         fields[0] != "GET" || !valid_filename(fields[1].c_str())) {
         send_peer_status(fd, "ERR");
-        return;
+        return false;
     }
+    filename = fields[1];
+    return true;
+}
 
-    const std::string &filename = fields[1];
-    const int file_fd = open(filename.c_str(), O_RDONLY | O_NOFOLLOW);
-    if (file_fd < 0) {
-        send_peer_status(fd, "NOK");
-        return;
-    }
-
-    struct stat info;
-    if (fstat(file_fd, &info) < 0 || !S_ISREG(info.st_mode) || info.st_size < 0 ||
-        info.st_size > MAX_FILE_SIZE) {
-        close(file_fd);
-        send_peer_status(fd, "NOK");
-        return;
-    }
-
+bool send_file_header(int socket_fd, off_t file_size)
+{
     char header[64];
     const int header_length = snprintf(header, sizeof(header), "RGT OK %lld\n",
-                                       static_cast<long long>(info.st_size));
+                                       static_cast<long long>(file_size));
     const PeerDeadline header_deadline = std::chrono::steady_clock::now() +
                                          std::chrono::milliseconds(TCP_CONTROL_DEADLINE_MS);
     if (header_length < 0 || static_cast<size_t>(header_length) >= sizeof(header) ||
-        write_all_until(fd, header, static_cast<size_t>(header_length),
+        write_all_until(socket_fd, header, static_cast<size_t>(header_length),
                         header_deadline) < 0) {
-        close(file_fd);
-        return;
+        return false;
     }
+    return true;
+}
 
+void send_file_contents(int socket_fd, int file_fd, off_t file_size)
+{
     char buffer[16384];
-    off_t remaining = info.st_size;
+    off_t remaining = file_size;
     while (remaining > 0) {
         const size_t wanted = remaining < static_cast<off_t>(sizeof(buffer))
                                   ? static_cast<size_t>(remaining)
@@ -126,12 +105,76 @@ void serve_connection(int fd)
         if (received < 0 && errno == EINTR)
             continue;
         if (received <= 0 ||
-            write_all_with_idle_timeout(fd, buffer, static_cast<size_t>(received),
+            write_all_with_idle_timeout(socket_fd, buffer, static_cast<size_t>(received),
                                         TCP_IDLE_TIMEOUT_MS) < 0)
             break;
         remaining -= received;
     }
-    close(file_fd);
+}
+
+void serve_connection(int fd)
+{
+    std::string filename;
+    if (!read_get_request(fd, filename))
+        return;
+
+    ScopedFd file_fd(open(filename.c_str(), O_RDONLY | O_NOFOLLOW));
+    if (file_fd.get() < 0) {
+        send_peer_status(fd, "NOK");
+        return;
+    }
+
+    struct stat info;
+    if (fstat(file_fd.get(), &info) < 0 || !S_ISREG(info.st_mode) ||
+        info.st_size < 0 || info.st_size > MAX_FILE_SIZE) {
+        send_peer_status(fd, "NOK");
+        return;
+    }
+
+    if (!send_file_header(fd, info.st_size))
+        return;
+    send_file_contents(fd, file_fd.get(), info.st_size);
+}
+
+int create_peer_listener(int port, std::string &error)
+{
+    const int listener_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener_fd < 0) {
+        error = std::string("Could not create peer TCP socket: ") + strerror(errno);
+        return -1;
+    }
+
+    auto fail = [&](const std::string &message) {
+        close(listener_fd);
+        error = message;
+        return -1;
+    };
+
+    int reuse_address = 1;
+    if (setsockopt(listener_fd, SOL_SOCKET, SO_REUSEADDR,
+                   &reuse_address, sizeof(reuse_address)) < 0)
+        return fail(std::string("Could not configure peer socket: ") + strerror(errno));
+
+    const int listener_flags = fcntl(listener_fd, F_GETFL, 0);
+    if (listener_flags < 0 ||
+        fcntl(listener_fd, F_SETFL, listener_flags | O_NONBLOCK) < 0)
+        return fail(std::string("Could not configure peer socket: ") + strerror(errno));
+
+    if (listener_fd >= FD_SETSIZE)
+        return fail("Peer TCP socket exceeds the select descriptor limit.");
+
+    struct sockaddr_in address = {};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons(static_cast<uint16_t>(port));
+    if (bind(listener_fd, reinterpret_cast<const struct sockaddr *>(&address),
+             sizeof(address)) < 0)
+        return fail(std::string("Could not bind peer TCP port ") + std::to_string(port) +
+                    ": " + strerror(errno));
+    if (listen(listener_fd, static_cast<int>(MAX_CLIENT_WORKERS)) < 0)
+        return fail(std::string("Could not listen on peer TCP port: ") + strerror(errno));
+
+    return listener_fd;
 }
 
 } // namespace
@@ -206,13 +249,83 @@ void PeerServer::remove_active_client(int fd)
     }
 }
 
+void PeerServer::reap_finished_workers()
+{
+    for (auto it = client_workers_.begin(); it != client_workers_.end();) {
+        if ((*it)->done.load(std::memory_order_acquire)) {
+            if ((*it)->thread.joinable())
+                (*it)->thread.join();
+            it = client_workers_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void PeerServer::handle_accepted_client(int client_fd)
+{
+    bool reject_busy = false;
+    bool reject_request = false;
+    bool close_without_reply = false;
+    {
+        std::lock_guard<std::mutex> lock(workers_mutex_);
+        if (!running_.load()) {
+            close_without_reply = true;
+        } else {
+            reap_finished_workers();
+
+            int client_slot = -1;
+            for (size_t i = 0; i < active_client_fds_.size(); ++i) {
+                if (active_client_fds_[i] < 0) {
+                    client_slot = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (client_workers_.size() >= MAX_CLIENT_WORKERS || client_slot < 0) {
+                reject_busy = true;
+            } else {
+                active_client_fds_[static_cast<size_t>(client_slot)] = client_fd;
+                try {
+                    auto client = std::make_shared<ClientWorker>();
+                    client_workers_.push_back(client);
+                    try {
+                        client->thread = std::thread([this, client_fd, client]() {
+                            try {
+                                serve_connection(client_fd);
+                            } catch (...) {
+                                send_peer_status(client_fd, "ERR");
+                            }
+                            remove_active_client(client_fd);
+                            close(client_fd);
+                            client->done.store(true, std::memory_order_release);
+                        });
+                    } catch (...) {
+                        client_workers_.pop_back();
+                        active_client_fds_[static_cast<size_t>(client_slot)] = -1;
+                        reject_request = true;
+                    }
+                } catch (...) {
+                    active_client_fds_[static_cast<size_t>(client_slot)] = -1;
+                    reject_request = true;
+                }
+            }
+        }
+    }
+
+    if (close_without_reply || reject_busy || reject_request) {
+        if (!close_without_reply)
+            send_peer_status(client_fd, reject_busy ? "NOK" : "ERR");
+        close(client_fd);
+    }
+}
+
 void PeerServer::serve(int port, std::promise<std::string> startup_result)
 {
-    int listener_fd = socket(AF_INET, SOCK_STREAM, 0);
+    std::string listener_error;
+    const int listener_fd = create_peer_listener(port, listener_error);
     if (listener_fd < 0) {
         running_.store(false);
-        startup_result.set_value(
-            std::string("Could not create peer TCP socket: ") + strerror(errno));
+        startup_result.set_value(listener_error);
         return;
     }
 
@@ -221,39 +334,6 @@ void PeerServer::serve(int port, std::promise<std::string> startup_result)
         running_.store(false);
         startup_result.set_value(message);
     };
-
-    int reuse_address = 1;
-    if (setsockopt(listener_fd, SOL_SOCKET, SO_REUSEADDR,
-                   &reuse_address, sizeof(reuse_address)) < 0) {
-        fail_start(std::string("Could not configure peer socket: ") + strerror(errno));
-        return;
-    }
-
-    const int listener_flags = fcntl(listener_fd, F_GETFL, 0);
-    if (listener_flags < 0 ||
-        fcntl(listener_fd, F_SETFL, listener_flags | O_NONBLOCK) < 0) {
-        fail_start(std::string("Could not configure peer socket: ") + strerror(errno));
-        return;
-    }
-    if (listener_fd >= FD_SETSIZE) {
-        fail_start("Peer TCP socket exceeds the select descriptor limit.");
-        return;
-    }
-
-    struct sockaddr_in address = {};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
-    address.sin_port = htons(static_cast<uint16_t>(port));
-    if (bind(listener_fd, reinterpret_cast<const struct sockaddr *>(&address),
-             sizeof(address)) < 0) {
-        fail_start(std::string("Could not bind peer TCP port ") + std::to_string(port) +
-                   ": " + strerror(errno));
-        return;
-    }
-    if (listen(listener_fd, static_cast<int>(MAX_CLIENT_WORKERS)) < 0) {
-        fail_start(std::string("Could not listen on peer TCP port: ") + strerror(errno));
-        return;
-    }
 
     try {
         client_workers_.clear();
@@ -271,15 +351,7 @@ void PeerServer::serve(int port, std::promise<std::string> startup_result)
     startup_result.set_value("");
 
     while (running_.load()) {
-        for (auto it = client_workers_.begin(); it != client_workers_.end();) {
-            if ((*it)->done.load(std::memory_order_acquire)) {
-                if ((*it)->thread.joinable())
-                    (*it)->thread.join();
-                it = client_workers_.erase(it);
-            } else {
-                ++it;
-            }
-        }
+        reap_finished_workers();
 
         fd_set readable;
         FD_ZERO(&readable);
@@ -304,67 +376,7 @@ void PeerServer::serve(int port, std::promise<std::string> startup_result)
                 perror("accept on peer server socket");
             break;
         }
-
-        bool reject_busy = false;
-        bool reject_request = false;
-        bool close_without_reply = false;
-        {
-            std::lock_guard<std::mutex> lock(workers_mutex_);
-            if (!running_.load()) {
-                close_without_reply = true;
-            } else {
-                for (auto it = client_workers_.begin(); it != client_workers_.end();) {
-                    if ((*it)->done.load(std::memory_order_acquire)) {
-                        if ((*it)->thread.joinable())
-                            (*it)->thread.join();
-                        it = client_workers_.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-
-                int client_slot = -1;
-                for (size_t i = 0; i < active_client_fds_.size(); ++i) {
-                    if (active_client_fds_[i] < 0) {
-                        client_slot = static_cast<int>(i);
-                        break;
-                    }
-                }
-                if (client_workers_.size() >= MAX_CLIENT_WORKERS || client_slot < 0) {
-                    reject_busy = true;
-                } else {
-                    active_client_fds_[static_cast<size_t>(client_slot)] = client_fd;
-                    try {
-                        auto client = std::make_shared<ClientWorker>();
-                        client_workers_.push_back(client);
-                        try {
-                            client->thread = std::thread([this, client_fd, client]() {
-                                try {
-                                    serve_connection(client_fd);
-                                } catch (...) {
-                                    send_peer_status(client_fd, "ERR");
-                                }
-                                remove_active_client(client_fd);
-                                close(client_fd);
-                                client->done.store(true, std::memory_order_release);
-                            });
-                        } catch (...) {
-                            client_workers_.pop_back();
-                            active_client_fds_[static_cast<size_t>(client_slot)] = -1;
-                            reject_request = true;
-                        }
-                    } catch (...) {
-                        active_client_fds_[static_cast<size_t>(client_slot)] = -1;
-                        reject_request = true;
-                    }
-                }
-            }
-        }
-        if (close_without_reply || reject_busy || reject_request) {
-            if (!close_without_reply)
-                send_peer_status(client_fd, reject_busy ? "NOK" : "ERR");
-            close(client_fd);
-        }
+        handle_accepted_client(client_fd);
     }
 
     {
