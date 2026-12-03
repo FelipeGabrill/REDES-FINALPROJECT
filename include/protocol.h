@@ -20,8 +20,6 @@ int valid_filename(const char *filename);
 int valid_label(const char *label);
 int parse_file_size(const std::string &text, unsigned long long &value);
 
-double Calculate_Random(void);
-
 int send_request(int fd, const struct sockaddr_in *server,
                  const char *request, char *reply, size_t reply_size);
 int parse_reply(const char *reply, const char *expected_prefix,
