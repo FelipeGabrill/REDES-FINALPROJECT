@@ -12,229 +12,176 @@
 #include <iostream>
 #include <sstream>
 #include <string>
-#include <vector>
 #include <unistd.h>
+#include <vector>
 
+// Encaminha os comandos do terminal para as operações da aplicação.
 namespace {
 
-    constexpr const char *DEFAULT_DS_IP = "193.136.138.142";
-    constexpr int DEFAULT_DS_PORT = 59000;
+constexpr const char *DEFAULT_DS_IP = "193.136.138.142";
+constexpr int DEFAULT_DS_PORT = 59000;
 
-    void usage(const char *program)
-    {
-        std::cerr << "Usage: " << program << " -m peerport [-n DSIP] [-p DSport]\n";
-    }
+// Mostra a sintaxe esperada quando a configuração de inicialização é inválida.
+void usage(const char *program)
+{
+    std::cerr << "Usage: " << program << " -m peerport [-n DSIP] [-p DSport]\n";
+}
 
-    void print_help()
-    {
-        std::cout << "Commands:\n"
-                << "  login UID password\n"
-                << "  publish filename label\n"
-                << "  remove filename\n"
-                << "  list\n"
-                << "  versions filename\n"
-                << "  where filename\n"
-                << "  get filename [label]\n"
-                << "  logout | unregister | help | exit\n"
-                << "Files are read from and saved to the current directory.\n";
-    }
+// Apresenta os comandos disponíveis na interface interativa.
+void print_help()
+{
+    std::cout << "Commands:\n"
+              << "  login UID password\n"
+              << "  publish filename label\n"
+              << "  remove filename\n"
+              << "  list\n"
+              << "  versions filename\n"
+              << "  where filename\n"
+              << "  get filename [label]\n"
+              << "  logout | unregister | help | exit\n"
+              << "Files are read from and saved to the current directory.\n";
+}
 
-    //transformar uma linha de texto em um vetor de palavras
-    void tokenize_command_line(const std::string &line,
-                            std::vector<std::string> &fields)
-    {
-        fields.clear();
-        std::istringstream input(line);
-        std::string field;
-        while (input >> field)
-            fields.push_back(field);
-    }
-
-    
-    bool execute_user_command(const std::vector<std::string> &fields,
-                            int udp_fd, const struct sockaddr_in &server,
-                            UserState &user, int peer_port)
-    {
-        if (fields.empty())
-            return true;
-
-        //O primeiro elemento que representa o nome do comando.
-        const std::string &command = fields[0];
-        if (command == "help") {
-            if (fields.size() != 1)
-                std::cout << "Usage: help\n";
-            else
-                print_help();
-        } else if (command == "login") {
-            if (fields.size() != 3) {
-                std::cout << "Usage: login UID password\n";
-            } else if (user.logged_in) {
-                std::cout << "A user is already logged in. Logout first.\n";
-            } else {
-                command_login(udp_fd, &server, &user,
-                            fields[1].c_str(), fields[2].c_str(), peer_port);
-            }
-        } else if (command == "logout") {
-            if (fields.size() != 1)
-                std::cout << "Usage: logout\n";
-            else
-                command_logout(udp_fd, &server, &user);
-        } else if (command == "unregister") {
-            if (fields.size() != 1)
-                std::cout << "Usage: unregister\n";
-            else
-                command_unregister(udp_fd, &server, &user);
-        } else if (command == "publish") {
-            if (fields.size() != 3)
-                std::cout << "Usage: publish filename label\n";
-            else
-                command_publish(udp_fd, &server, &user,
-                                fields[1].c_str(), fields[2].c_str());
-        } else if (command == "remove") {
-            if (fields.size() != 2)
-                std::cout << "Usage: remove filename\n";
-            else
-                command_remove(udp_fd, &server, &user, fields[1].c_str());
-        } else if (command == "list") {
-            if (fields.size() != 1)
-                std::cout << "Usage: list\n";
-            else
-                command_list(udp_fd, &server);
-        } else if (command == "versions") {
-            if (fields.size() != 2)
-                std::cout << "Usage: versions filename\n";
-            else
-                command_versions(&server, ntohs(server.sin_port), fields[1].c_str());
-        } else if (command == "where") {
-            if (fields.size() != 2)
-                std::cout << "Usage: where filename\n";
-            else
-                command_where(udp_fd, &server, ntohs(server.sin_port),
-                            fields[1].c_str());
-        } else if (command == "get") {
-            if (fields.size() != 2 && fields.size() != 3)
-                std::cout << "Usage: get filename [label]\n";
-            else
-                command_get(udp_fd, &server, ntohs(server.sin_port),
-                            fields[1].c_str(),
-                            fields.size() == 3 ? fields[2].c_str() : nullptr);
-        } else if (command == "exit") {
-            if (fields.size() != 1) {
-                std::cout << "Usage: exit\n";
-            } else if (user.logged_in) {
-                std::cout << "Please execute logout before exit.\n";
-            } else {
-                return false;
-            }
-        } else {
-            std::cout << "Unknown command. Type 'help' to see the available commands.\n";
-        }
+bool execute_user_command(const std::vector<std::string> &args,
+                          int udp_fd, const struct sockaddr_in &server,
+                          int ds_port, UserState &user, int peer_port)
+{
+    // Confere a quantidade de argumentos; cada operação valida os seus valores.
+    if (args.empty())
         return true;
+
+    const std::string &command = args[0];
+    const size_t count = args.size();
+    if (command == "help") {
+        if (count == 1) print_help();
+        else std::cout << "Usage: help\n";
+    } else if (command == "login") {
+        if (count != 3) std::cout << "Usage: login UID password\n";
+        else if (user.logged_in) std::cout << "A user is already logged in. Logout first.\n";
+        else command_login(udp_fd, &server, &user, args[1].c_str(), args[2].c_str(), peer_port);
+    } else if (command == "logout") {
+        if (count == 1) command_logout(udp_fd, &server, &user);
+        else std::cout << "Usage: logout\n";
+    } else if (command == "unregister") {
+        if (count == 1) command_unregister(udp_fd, &server, &user);
+        else std::cout << "Usage: unregister\n";
+    } else if (command == "publish") {
+        if (count == 3) command_publish(udp_fd, &server, &user, args[1].c_str(), args[2].c_str());
+        else std::cout << "Usage: publish filename label\n";
+    } else if (command == "remove") {
+        if (count == 2) command_remove(udp_fd, &server, &user, args[1].c_str());
+        else std::cout << "Usage: remove filename\n";
+    } else if (command == "list") {
+        if (count == 1) command_list(udp_fd, &server);
+        else std::cout << "Usage: list\n";
+    } else if (command == "versions") {
+        if (count == 2) command_versions(&server, ds_port, args[1].c_str());
+        else std::cout << "Usage: versions filename\n";
+    } else if (command == "where") {
+        if (count == 2) command_where(udp_fd, &server, ds_port, args[1].c_str());
+        else std::cout << "Usage: where filename\n";
+    } else if (command == "get") {
+        if (count == 2 || count == 3)
+            command_get(udp_fd, &server, ds_port, args[1].c_str(),
+                        count == 3 ? args[2].c_str() : nullptr);
+        else
+            std::cout << "Usage: get filename [label]\n";
+    } else if (command == "exit") {
+        // A saída exige logout para não deixar a sessão ativa no Directory Server.
+        if (count != 1) std::cout << "Usage: exit\n";
+        else if (user.logged_in) std::cout << "Please execute logout before exit.\n";
+        else return false;
+    } else {
+        std::cout << "Unknown command. Type 'help' to see the available commands.\n";
     }
+    return true;
+}
 
-    void run_user_interface(int udp_fd, const struct sockaddr_in &server,
-                            UserState &user, int peer_port)
-    {
-        // Cria a variavel que recebera a linha digitada
-        std::string line;
+void run_user_interface(int udp_fd, const struct sockaddr_in &server,
+                        UserState &user, int peer_port)
+{
+    // Mantém a sessão interativa até ao comando de saída ou ao fim da entrada.
+    print_help();
+    const int ds_port = ntohs(server.sin_port);
+    std::string line;
 
-        // Apresenta os comandos
-        print_help();
-
-        while (true) {
-            std::cout << "> " << std::flush;
-            if (!std::getline(std::cin, line)) {
-                std::cout << '\n';
-                if (user.logged_in) {
-                    std::cout << "Input closed; attempting to log out the active user.\n";
-                    command_logout(udp_fd, &server, &user);
-                    if (user.logged_in)
-                        std::cerr << "Logout could not be confirmed; the Directory Server may still consider this user active.\n";
-                }
-                return;
+    while (true) {
+        std::cout << "> " << std::flush;
+        if (!std::getline(std::cin, line)) {
+            std::cout << '\n';
+            // EOF também encerra a interface; tenta limpar no servidor qualquer sessão local ativa.
+            if (user.logged_in) {
+                std::cout << "Input closed; attempting to log out the active user.\n";
+                command_logout(udp_fd, &server, &user);
+                if (user.logged_in)
+                    std::cerr << "Logout could not be confirmed; the Directory Server may still consider this user active.\n";
             }
-            if (line.size() > MAX_LINE - 1) {
-                std::cout << "Command is too long (maximum " << MAX_LINE - 1
-                        << " characters).\n";
-                continue;
-            }
-
-            std::vector<std::string> fields;
-            tokenize_command_line(line, fields);
-            if (!execute_user_command(fields, udp_fd, server, user, peer_port))
-                return;
+            return;
         }
-    }
 
-} 
+        std::istringstream input(line);
+        std::vector<std::string> args;
+        for (std::string word; input >> word;)
+            args.push_back(word);
+        if (!execute_user_command(args, udp_fd, server, ds_port, user, peer_port))
+            return;
+    }
+}
+
+} // namespace
 
 int main(int argc, char *argv[])
 {
+    // Lê a configuração, prepara a rede e inicia o servidor peer.
     const char *ds_ip = DEFAULT_DS_IP;
     int ds_port = DEFAULT_DS_PORT;
     int peer_port = -1;
-    int option;
 
-    while ((option = getopt(argc, argv, "m:n:p:")) != -1) {
-        switch (option) {
-        case 'm':
+    for (int option; (option = getopt(argc, argv, "m:n:p:")) != -1;) {
+        if (option == 'm') {
             if (!valid_port(optarg, &peer_port)) {
                 std::cerr << "Invalid peer port: " << optarg << '\n';
                 return 1;
             }
-            break;
-        case 'n':
+        } else if (option == 'n') {
             ds_ip = optarg;
-            break;
-        case 'p':
+        } else if (option == 'p') {
             if (!valid_port(optarg, &ds_port)) {
                 std::cerr << "Invalid Directory Server port: " << optarg << '\n';
                 return 1;
             }
-            break;
-        default:
+        } else {
             usage(argv[0]);
             return 1;
         }
     }
-
-    // Verifica se sobraram argumentos não processados.
     if (optind != argc) {
         usage(argv[0]);
         return 1;
     }
-
-    // Verifica se o argumento obrigatório -m foi informado.
-    if (peer_port == -1) {
+    if (peer_port < 1) {
         std::cerr << "Error: -m peerport is mandatory.\n";
         usage(argv[0]);
         return 1;
     }
 
-    // SIGPIPE is ignored process-wide, so all threads and socket sends are protected.
+    // Impede que uma escrita TCP para um peer desconectado encerre o processo.
     struct sigaction action {};
     action.sa_handler = SIG_IGN;
     sigemptyset(&action.sa_mask);
-    action.sa_flags = 0;
-    if (::sigaction(SIGPIPE, &action, nullptr) < 0) {
+    if (sigaction(SIGPIPE, &action, nullptr) < 0) {
         std::perror("sigaction SIGPIPE");
         return EXIT_FAILURE;
     }
 
-    // Criação do endereço do Directory Server
-    struct sockaddr_in server;
+    struct sockaddr_in server {};
     if (make_server_address(&server, ds_ip, ds_port) < 0)
         return 1;
-
-
-    // Criação do socket UDP
-    // O ScopedFd é um mecanismo de RAII: quando o objeto sai de escopo, ele fecha automaticamente o descritor que possui.
     ScopedFd udp_socket(create_udp_socket());
     if (udp_socket.get() < 0)
         return 1;
 
-
-    // Inicialização do Peer Server
+    // O PeerServer permanece ativo durante toda a sessão do usuário.
     PeerServer peer_server;
     std::string peer_error;
     if (!peer_server.start(peer_port, peer_error)) {
@@ -243,12 +190,9 @@ int main(int argc, char *argv[])
     }
 
     std::cout << "NetBoX User (C++17)\n"
-              << "Directory Server: " << ds_ip << ':' << ds_port
-              << " (UDP and TCP)\n"
+              << "Directory Server: " << ds_ip << ':' << ds_port << " (UDP and TCP)\n"
               << "Peer TCP server listening on port " << peer_port << "\n";
 
-    
-    // Estado do usuário
     UserState user{};
     run_user_interface(udp_socket.get(), server, user, peer_port);
     peer_server.stop();

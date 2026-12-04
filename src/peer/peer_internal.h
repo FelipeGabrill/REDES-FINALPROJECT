@@ -11,12 +11,14 @@
 
 namespace peer_internal {
 
+// Limites usados pelo protocolo TCP peer para controle e inatividade.
 constexpr int TCP_CONTROL_DEADLINE_MS = 30000;
 constexpr int TCP_IDLE_TIMEOUT_SECONDS = 30;
 constexpr int TCP_IDLE_TIMEOUT_MS = TCP_IDLE_TIMEOUT_SECONDS * 1000;
 
 using PeerDeadline = std::chrono::steady_clock::time_point;
 
+// Converte o prazo absoluto em milissegundos para poll().
 inline int remaining_ms(const PeerDeadline &deadline)
 {
     const auto now = std::chrono::steady_clock::now();
@@ -24,10 +26,12 @@ inline int remaining_ms(const PeerDeadline &deadline)
         errno = ETIMEDOUT;
         return 0;
     }
+    // Arredonda para cima para não transformar um prazo ainda positivo em timeout imediato.
     const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
     return static_cast<int>(remaining.count());
 }
 
+// Aguarda atividade no socket sem ultrapassar o prazo fornecido.
 inline int wait_for_socket(int fd, short events, const PeerDeadline &deadline)
 {
     while (true) {
@@ -49,15 +53,18 @@ inline int wait_for_socket(int fd, short events, const PeerDeadline &deadline)
             errno = EBADF;
             return -1;
         }
+        // POLLERR/POLLHUP são entregues ao próximo send/recv para obter o erro específico.
         return 0;
     }
 }
 
+// Evita que send() bloqueie entre poll() e a operação de escrita.
 inline int peer_send_flags(void)
 {
     return MSG_DONTWAIT;
 }
 
+// Envia a mensagem de controle completa dentro de um prazo absoluto.
 inline int write_all_until(int fd, const char *data, size_t length,
                     const PeerDeadline &deadline)
 {
@@ -71,11 +78,13 @@ inline int write_all_until(int fd, const char *data, size_t length,
             continue;
         if (written <= 0)
             return -1;
+        // Avança apenas pelos bytes confirmados; send() pode completar só parte da mensagem.
         offset += static_cast<size_t>(written);
     }
     return 0;
 }
 
+// Divide campos do peer e rejeita espaços repetidos e caracteres de controle.
 inline bool split_protocol_tokens(const std::string &line,
                            std::vector<std::string> &tokens)
 {
@@ -92,6 +101,7 @@ inline bool split_protocol_tokens(const std::string &line,
         }
         if (i != line.size() && line[i] != ' ')
             continue;
+        // Campos vazios indicam espaços duplicados ou no início da mensagem.
         if (i == start)
             return false;
         tokens.emplace_back(line, start, i - start);
@@ -100,10 +110,12 @@ inline bool split_protocol_tokens(const std::string &line,
     return true;
 }
 
+// Lê uma linha limitada, byte a byte, até nova linha, desconexão ou timeout.
 inline bool read_line_until(int fd, std::string &line, size_t max_length,
                      const PeerDeadline &deadline)
 {
     line.clear();
+    // Se atingir max_length sem newline, a linha é recusada em vez de truncada.
     while (line.size() < max_length) {
         char byte = '\0';
         if (wait_for_socket(fd, POLLIN, deadline) < 0)
@@ -116,6 +128,7 @@ inline bool read_line_until(int fd, std::string &line, size_t max_length,
             return false;
         if (byte == '\n')
             return true;
+        // CR, NUL e controles C0 invalidam a linha antes do parser de tokens.
         if (byte == '\r' || byte == '\0' ||
             static_cast<unsigned char>(byte) < static_cast<unsigned char>(' '))
             return false;

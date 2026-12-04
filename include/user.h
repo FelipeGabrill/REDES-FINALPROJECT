@@ -3,6 +3,7 @@
 
 #include "protocol.h"
 
+// Estado local das credenciais autenticadas no Directory Server.
 struct UserState {
     char uid[UID_LEN + 1] = {};
     char password[PASSWORD_LEN + 1] = {};
