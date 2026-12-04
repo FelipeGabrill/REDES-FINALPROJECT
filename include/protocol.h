@@ -1,10 +1,11 @@
 #ifndef PROTOCOL_H
 #define PROTOCOL_H
 
-// Limites e validadores comuns aos comandos e aos módulos de rede.
-#include <netinet/in.h>
+// Limites, validadores e leitura das mensagens do protocolo.
+#include <cstdint>
 #include <stddef.h>
 #include <string>
+#include <vector>
 
 #define UID_LEN 6
 #define PASSWORD_LEN 8
@@ -20,11 +21,11 @@ int valid_filename(const char *filename);
 int valid_label(const char *label);
 int parse_file_size(const std::string &text, unsigned long long &value);
 
-// Envia um pedido UDP e recebe a resposta num objeto dimensionado pelo conteúdo.
-int send_request(int fd, const struct sockaddr_in *server,
-                 const std::string &request, std::string &reply);
-// Extrai o estado após confirmar o prefixo da resposta.
-int parse_reply(const std::string &reply, const char *expected_prefix,
-                std::string &status);
+// Divide uma mensagem nas palavras separadas por espaços (o '\n' final é ignorado).
+std::vector<std::string> split_protocol_line(const std::string &line);
+// Confere o prefixo e o número de campos de uma resposta do DS (prefixo e status
+// incluídos); se a resposta não bater, avisa o usuário e devolve false.
+bool check_reply(const std::vector<std::string> &fields, const char *prefix,
+                 size_t min_fields, size_t max_fields = SIZE_MAX);
 
 #endif

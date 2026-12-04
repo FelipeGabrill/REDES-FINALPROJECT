@@ -2,11 +2,11 @@
 CXX = g++
 CXXFLAGS = -g -Wall -Wextra -Wpedantic -std=c++17 -pthread -Iinclude
 
-# O executável reúne os módulos da interface, rede, protocolo, comandos e peers.
+# O executável reúne os módulos da interface, console, rede, protocolo, comandos e peers.
 TARGET = user
-SOURCES = src/app/user.cpp src/network/network.cpp src/protocol/protocol.cpp src/commands/commands.cpp src/peer/peer_server.cpp src/peer/peer_client.cpp
+SOURCES = src/app/user.cpp src/console/console.cpp src/network/network.cpp src/protocol/protocol.cpp src/commands/commands.cpp src/peer/peer.cpp
 OBJECTS = $(SOURCES:.cpp=.o)
-HEADERS = $(wildcard include/*.h src/peer/*.h)
+HEADERS = $(wildcard include/*.h)
 
 .PHONY: all clean
 

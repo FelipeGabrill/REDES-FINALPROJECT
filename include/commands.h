@@ -3,15 +3,9 @@
 
 #include "user.h"
 
+#include <netinet/in.h>
 #include <string>
-
-// Localização de uma versão devolvida pelo Directory Server.
-struct PeerEndpoint {
-    std::string uid;
-    std::string ip;
-    int port;
-    unsigned long long expected_size;
-};
+#include <vector>
 
 // Autentica o usuário e guarda as credenciais se o servidor aceitar.
 int command_login(int fd, const struct sockaddr_in *server,
@@ -30,13 +24,17 @@ int command_remove(int fd, const struct sockaddr_in *server, UserState *user,
 // Lista os recursos conhecidos pelo Directory Server.
 int command_list(int fd, const struct sockaddr_in *server);
 // Consulta as versões publicadas de um arquivo.
-int command_versions(const struct sockaddr_in *server, int ds_port,
-                     const char *filename);
+int command_versions(const struct sockaddr_in *server, const char *filename);
 // Localiza peers que anunciam versões disponíveis do arquivo.
-int command_where(int udp_fd, const struct sockaddr_in *server, int ds_port,
+int command_where(int udp_fd, const struct sockaddr_in *server,
                   const char *filename);
-// Seleciona versões elegíveis e tenta baixá-las na ordem definida.
-int command_get(int udp_fd, const struct sockaddr_in *server, int ds_port,
-                const char *filename, const char *label = nullptr);
+// Começa o download de filename numa thread própria e volta logo ao prompt; o
+// resultado aparece no terminal quando ele terminar.
+int command_get(const struct sockaddr_in *server, const char *filename,
+                const char *label = nullptr);
+// Arquivos cujo download em segundo plano ainda não terminou.
+std::vector<std::string> downloads_in_progress();
+// Espera até todos os downloads em segundo plano terminarem.
+void wait_for_downloads();
 
 #endif
